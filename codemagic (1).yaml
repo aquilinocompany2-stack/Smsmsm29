@@ -1,0 +1,145 @@
+# Codemagic build for CapCraft (Android).
+#
+# This file must stay in the ROOT of the repository (next to README.md and the src/ folder),
+# otherwise Codemagic reports "No configuration file found".
+#
+# What it does: the same steps as .github/workflows/release.yml. It installs Rust, cargo-ndk and
+# the Android NDK, builds FFmpeg for the phone, fetches sherpa-onnx, then runs Gradle, which
+# compiles the Rust engine and produces the APK (64-bit ARM phones).
+#
+# Signing: with no key the APK is signed with the debug key (it installs fine, but it is not for
+# the Play Store). To sign with your own key, add these variables in Codemagic (App settings >
+# Environment variables, group "capcraft_signing", marked Secret) and uncomment the "groups" lines:
+#   CAPCRAFT_KEYSTORE_BASE64    the keystore file, base64-encoded
+#   CAPCRAFT_KEYSTORE_PASSWORD  its password
+#   CAPCRAFT_KEY_ALIAS          the key's alias
+#   CAPCRAFT_KEY_PASSWORD       the key's password
+workflows:
+  android-release:
+    name: CapCraft Android APK
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+    environment:
+      java: 21
+      # groups:
+      #   - capcraft_signing
+      vars:
+        NDK_VERSION: "29.0.14206865"
+        CARGO_NDK_VERSION: "4.1.2"
+        RUST_TARGET: aarch64-linux-android
+        ANDROID_ABI: arm64-v8a
+        ANDROID_DIR: src/crates/capcraft-android/android
+        CARGO_TERM_COLOR: always
+        CARGO_INCREMENTAL: "0"
+        # whisper.cpp compiles for the phone's baseline CPU, not the build machine's
+        GGML_NATIVE: "OFF"
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/src/vendor/ffmpeg/aarch64-linux-android
+        - $HOME/.cargo/registry
+        - $HOME/.cargo/git
+        - $HOME/.gradle/caches
+    scripts:
+      - name: Prepare the checkout
+        script: |
+          set -euo pipefail
+          # files uploaded through a website lose their "executable" flag
+          chmod +x src/scripts/*.sh "$ANDROID_DIR/gradlew"
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then echo "No Android SDK on this machine"; exit 1; fi
+          NDK="$SDK/ndk/$NDK_VERSION"
+          # every later step reads these
+          {
+            echo "ANDROID_HOME=$SDK"
+            echo "ANDROID_SDK_ROOT=$SDK"
+            echo "ANDROID_NDK_HOME=$NDK"
+            echo "ANDROID_NDK_ROOT=$NDK"
+          } >> "$CM_ENV"
+          echo "sdk.dir=$SDK" > "$ANDROID_DIR/local.properties"
+
+      - name: Build tools (cmake, make)
+        script: |
+          set -euo pipefail
+          if [ "$(uname -s)" = Darwin ]; then
+            command -v cmake >/dev/null || brew install cmake
+          else
+            sudo apt-get update
+            sudo apt-get install -y cmake make libclang-dev curl bzip2 xz-utils
+          fi
+          cmake --version
+
+      - name: Install the Android NDK
+        script: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMANAGER" ] || SDKMANAGER="$(command -v sdkmanager || true)"
+          [ -n "$SDKMANAGER" ] || SDKMANAGER="$(find "$ANDROID_HOME" -name sdkmanager -type f | head -1)"
+          if [ -z "$SDKMANAGER" ]; then echo "sdkmanager not found in $ANDROID_HOME"; exit 1; fi
+          # "yes" ends with a broken pipe once sdkmanager stops reading: that is not a failure
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses >/dev/null
+          yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          set -o pipefail
+          test -d "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" || { echo "The NDK did not install"; exit 1; }
+          ls "$ANDROID_NDK_HOME"
+
+      - name: Install Rust and cargo-ndk
+        script: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd src
+          # the release src/rust-toolchain.toml names
+          rustup toolchain install
+          rustup target add "$RUST_TARGET"
+          rustc --version
+          if ! cargo ndk --version 2>/dev/null | grep -q "$CARGO_NDK_VERSION"; then
+            cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked
+          fi
+
+      - name: FFmpeg for Android
+        script: |
+          set -euo pipefail
+          if [ -d "src/vendor/ffmpeg/$RUST_TARGET/lib" ]; then
+            echo "FFmpeg is already built (restored from the cache)"
+          else
+            src/scripts/ffmpeg-mobile.sh "$RUST_TARGET"
+          fi
+
+      - name: sherpa-onnx for Android
+        script: |
+          set -euo pipefail
+          src/scripts/sherpa-mobile.sh "$RUST_TARGET"
+
+      - name: Release key (optional)
+        script: |
+          set -euo pipefail
+          if [ -n "${CAPCRAFT_KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$CAPCRAFT_KEYSTORE_BASE64" | base64 --decode > "$HOME/capcraft-release.p12"
+            echo "CAPCRAFT_KEYSTORE=$HOME/capcraft-release.p12" >> "$CM_ENV"
+            echo "The APK will be signed with your release key"
+          else
+            echo "No release key given: the APK will be signed with the debug key"
+          fi
+
+      - name: Build the APK
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          VERSION="$(sed -n 's/^capcraft\.version=//p' "$ANDROID_DIR/gradle.properties")"
+          cd src
+          eval "$(scripts/mobile-env.sh "$RUST_TARGET")"
+          cd "$CM_BUILD_DIR/$ANDROID_DIR"
+          ./gradlew assembleRelease "-Pcapcraft.abis=$ANDROID_ABI" --no-daemon --stacktrace
+          mkdir -p "$CM_BUILD_DIR/dist"
+          cp app/build/outputs/apk/release/app-release.apk "$CM_BUILD_DIR/dist/capcraft-android-$VERSION.apk"
+          ls -lh "$CM_BUILD_DIR/dist"
+
+      - name: Remove the release key
+        script: rm -f "$HOME/capcraft-release.p12"
+        ignore_failure: true
+
+    artifacts:
+      - dist/*.apk
